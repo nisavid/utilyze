@@ -1,0 +1,32 @@
+name: Triage label
+
+# Every new issue gets `needs-triage`, so nothing skips the queue, unless it
+# was opened with a Wayfinder label or a triage state label already on it.
+
+on:
+  issues:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  label:
+    if: >-
+      ${{
+        !contains(join(github.event.issue.labels.*.name, ' '), 'wayfinder:') &&
+        !contains(github.event.issue.labels.*.name, 'needs-triage') &&
+        !contains(github.event.issue.labels.*.name, 'needs-info') &&
+        !contains(github.event.issue.labels.*.name, 'ready-for-agent') &&
+        !contains(github.event.issue.labels.*.name, 'ready-for-human') &&
+        !contains(github.event.issue.labels.*.name, 'wontfix')
+      }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Add needs-triage
+        run: gh issue edit "$NUMBER" --add-label needs-triage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}

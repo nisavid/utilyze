@@ -1,13 +1,13 @@
 # Offline / airgapped installation
 
-These instructions are for machines without internet access. The installer requires internet at install time, and `utlz` will also try to download CUPTI from PyPI on first run if it can't find it locally — both need to be handled manually.
+These instructions are for machines without internet access. The installer requires internet at install time, and unprivileged `utlz` runs can offer to download missing CUPTI libraries from PyPI — both need to be handled manually. Privileged runs never download CUPTI or load it from a user cache.
 
-**You may not need the CUPTI files.** If the airgapped machine already has the CUDA toolkit or the `nvidia-cuda-cupti-cu12` pip package, `utlz` will find CUPTI on its own — skip step 1b and the `cupti-<version>` steps below and just copy the binary.
+**You may not need the CUPTI files.** If the airgapped machine already has the CUDA toolkit or the `nvidia-cuda-cupti-cu12` pip package, `utlz` may find CUPTI on its own. For privileged runs, this must be a system installation: both libraries and every directory in their resolved paths must be root-owned and not group- or world-writable. User packages and caches are only supported for unprivileged runs.
 
 <details>
 <summary>Check whether CUPTI is already present</summary>
 
-Run this on the airgapped machine — it checks the CUDA toolkit, the `nvidia-cuda-cupti-cu12` pip package, and the loader cache. If anything prints, CUPTI is already available:
+Run this on the airgapped machine to find potential installations. A result in the loader cache alone does not establish that a path is permitted for privileged loading:
 
 ```bash
 ldconfig -p | grep libnvperf_host
@@ -60,8 +60,8 @@ Pick one of the two options below. The commands use `utlz-linux-amd64`; on Grace
 ```bash
 sudo install -m 0755 utlz-linux-amd64 /usr/local/bin/utlz
 sudo ln -sf utlz /usr/local/bin/utilyze
-sudo mkdir -p /root/.cache/utlz/cupti-<version>
-sudo cp cupti/libnvperf_host.so cupti/libnvperf_target.so /root/.cache/utlz/cupti-<version>/
+sudo install -d -o root -g root -m 0755 /usr/local/lib/utilyze/cupti
+sudo install -o root -g root -m 0644 cupti/libnvperf_host.so cupti/libnvperf_target.so /usr/local/lib/utilyze/cupti/
 ```
 
 Run:
@@ -69,6 +69,8 @@ Run:
 ```bash
 sudo utlz
 ```
+
+All parent directories, including `/usr/local/lib/utilyze`, must also be root-owned and not group- or world-writable. Start `utlz` with `LD_LIBRARY_PATH` unset, not merely empty; privileged library loading rejects it rather than letting it redirect dependencies. Administrator-installed libraries and the system dynamic linker configuration remain trusted.
 
 ### Option 2: Run without `sudo` (requires one-time host admin setup)
 
@@ -90,8 +92,9 @@ install -m 0755 utlz-linux-amd64 ~/.local/bin/utlz
 ln -sf utlz ~/.local/bin/utilyze
 # make sure ~/.local/bin is on your PATH
 
-mkdir -p ~/.cache/utlz/cupti-<version>
-cp cupti/libnvperf_host.so cupti/libnvperf_target.so ~/.cache/utlz/cupti-<version>/
+cache_root="${XDG_CACHE_HOME:-$HOME/.cache}"
+mkdir -p "$cache_root/utlz/cupti-<version>"
+cp cupti/libnvperf_host.so cupti/libnvperf_target.so "$cache_root/utlz/cupti-<version>/"
 ```
 
 Run:
@@ -106,4 +109,4 @@ utlz
 utlz --version
 ```
 
-Then start it (`sudo utlz` or `utlz` depending on path). You should see the live monitoring TUI. If `utlz` complains it can't find CUPTI, double-check that `libnvperf_host.so` and `libnvperf_target.so` are sitting directly inside the `cupti-<version>/` directory under the cache of the user that's running `utlz` (`/root/.cache/utlz/cupti-<version>/` for `sudo`, `~/.cache/utlz/cupti-<version>/` otherwise).
+Then start it (`sudo utlz` or `utlz` depending on path). You should see the live monitoring TUI. If `utlz` cannot find CUPTI, check that both libraries are directly inside `/usr/local/lib/utilyze/cupti/` for privileged runs, or `$cache_root/utlz/cupti-<version>/` for unprivileged runs, where `cache_root="${XDG_CACHE_HOME:-$HOME/.cache}"` as in the install commands above. For privileged runs, also check ownership and permissions of the libraries and every parent directory. The root user's cache is not a privileged search location.

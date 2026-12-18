@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"sort"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/systalyze/utilyze/internal/config"
+	"github.com/systalyze/utilyze/internal/ffi"
 	"github.com/systalyze/utilyze/internal/ffi/cupti"
 	"github.com/systalyze/utilyze/internal/ffi/nvml"
 	"github.com/systalyze/utilyze/internal/ffi/sampler"
@@ -42,6 +44,7 @@ const (
 
 	serviceModeEnv = "UTLZ_SERVICE_MODE"
 	serviceAddrEnv = "UTLZ_SERVICE_ADDR"
+	serviceHostEnv = "UTLZ_SERVICE_HOST"
 
 	serviceModeAuto   = "auto"
 	serviceModeServer = "server"
@@ -63,6 +66,7 @@ func main() {
 	var logLevel string
 
 	var serviceAddr string
+	var serviceHost string
 	var serviceMode string
 	var servicePort string
 
@@ -72,6 +76,7 @@ func main() {
 
 	flag.StringVar(&serviceAddr, "connect", os.Getenv(serviceAddrEnv), "address to connect to for remote metrics over websocket")
 	flag.StringVar(&serviceAddr, "c", os.Getenv(serviceAddrEnv), "address to connect to for remote metrics over websocket")
+	flag.StringVar(&serviceHost, "host", defaultServiceHost(), "host/interface to listen on for server mode")
 	flag.StringVar(&serviceMode, "mode", defaultServiceMode(), "service mode to run in (auto, server, client)")
 	flag.StringVar(&servicePort, "port", "8079", "port to listen on for server mode")
 
@@ -120,7 +125,7 @@ func main() {
 	runCfg := runConfig{
 		mode:        serviceMode,
 		connectAddr: serviceAddress(serviceAddr, servicePort),
-		listenAddr:  serviceAddress("", servicePort),
+		listenAddr:  listenAddress(serviceHost, servicePort),
 		config:      config.Load(),
 	}
 	if err := run(context.Background(), deviceIds, runCfg); err != nil {
@@ -190,7 +195,13 @@ func run(ctx context.Context, deviceIds []int, runCfg runConfig) error {
 		if service.ServerAvailable(ctx, runCfg.connectAddr, runCfg.config.ClientID) {
 			return runClient(ctx, runCfg.connectAddr, runCfg.config.ClientID)
 		}
-		return runLocal(ctx, deviceIds, runCfg.listenAddr, runCfg.config.ClientID)
+		if err := runLocal(ctx, deviceIds, runCfg.listenAddr, runCfg.config.ClientID); err != nil {
+			if errors.Is(err, ffi.ErrUnsupportedPlatform) {
+				return runClient(ctx, runCfg.connectAddr, runCfg.config.ClientID)
+			}
+			return err
+		}
+		return nil
 	default:
 		return fmt.Errorf("unknown service mode %q", mode)
 	}
@@ -213,22 +224,41 @@ func defaultServiceMode() string {
 	return serviceModeAuto
 }
 
+func defaultServiceHost() string {
+	if host := strings.TrimSpace(os.Getenv(serviceHostEnv)); host != "" {
+		return host
+	}
+	return service.DefaultHost
+}
+
 func serviceAddress(addr string, port string) string {
 	if strings.TrimSpace(addr) != "" {
 		return addr
+	}
+	return listenAddress(service.DefaultHost, port)
+}
+
+func listenAddress(host string, port string) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		host = service.DefaultHost
 	}
 	port = strings.TrimSpace(port)
 	if port == "" {
 		port = service.DefaultPort
 	}
-	return service.DefaultHost + ":" + port
+	return net.JoinHostPort(host, port)
 }
 
 func ensureCanCollectMetrics() (bool, error) {
 	if err := cupti.EnsureLoaded(); err != nil {
 		return false, err
 	}
-	if hasCaps, _ := sampler.HasProfilingCapabilities(); hasCaps || os.Getenv("UTLZ_DISABLE_PROFILING_WARNING") == "1" {
+	hasCaps, err := sampler.HasProfilingCapabilities()
+	if err != nil {
+		return false, fmt.Errorf("could not determine profiling capabilities: %w", err)
+	}
+	if hasCaps || os.Getenv("UTLZ_DISABLE_PROFILING_WARNING") == "1" {
 		return true, nil
 	}
 
@@ -254,8 +284,12 @@ func ensureCanCollectMetrics() (bool, error) {
 }
 
 func runServer(ctx context.Context, deviceIds []int, addr string, clientID string) error {
-	if _, err := ensureCanCollectMetrics(); err != nil {
+	ok, err := ensureCanCollectMetrics()
+	if err != nil {
 		return err
+	}
+	if !ok {
+		return fmt.Errorf("profiling capabilities are not enabled")
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -279,7 +313,7 @@ func runServer(ctx context.Context, deviceIds []int, addr string, clientID strin
 		svc.BroadcastCeilings(perGPU)
 	})
 	if err != nil {
-		return err
+		slog.Debug("could not start metrics reporter; continuing without reporting", "err", err)
 	}
 	if reporter != nil {
 		go reporter.Start(ctx)
@@ -296,12 +330,16 @@ func runServer(ctx context.Context, deviceIds []int, addr string, clientID strin
 }
 
 func runLocal(ctx context.Context, deviceIds []int, addr string, clientID string) error {
-	if _, err := ensureCanCollectMetrics(); err != nil {
+	ok, err := ensureCanCollectMetrics()
+	if err != nil {
 		return err
+	}
+	if !ok {
+		return fmt.Errorf("profiling capabilities are not enabled")
 	}
 
 	svc := service.NewService()
-	return runTUI(ctx, "", func(ctx context.Context, p *tea.Program) error {
+	return runTUI(ctx, service.LiveURL(addr), func(ctx context.Context, p *tea.Program) error {
 		collector, err := metrics.NewCollector(deviceIds, metricsInterval)
 		if err != nil {
 			return err
@@ -313,7 +351,7 @@ func runLocal(ctx context.Context, deviceIds []int, addr string, clientID string
 			p.Send(top.RooflineCeilingMsg{PerGPU: convertCeilings(perGPU)})
 		})
 		if err != nil {
-			return err
+			slog.Debug("could not start metrics reporter; continuing without reporting", "err", err)
 		}
 		if reporter != nil {
 			go reporter.Start(ctx)
@@ -322,7 +360,7 @@ func runLocal(ctx context.Context, deviceIds []int, addr string, clientID string
 
 		go func() {
 			if err := svc.Run(ctx, addr); err != nil && ctx.Err() == nil {
-				p.Send(top.ErrorMsg{Error: err})
+				slog.Debug("could not start local metrics sharing service; continuing local monitoring", "addr", addr, "err", err)
 			}
 		}()
 
@@ -338,7 +376,7 @@ func runLocal(ctx context.Context, deviceIds []int, addr string, clientID string
 }
 
 func runClient(ctx context.Context, addr string, clientID string) error {
-	return runTUI(ctx, "", func(ctx context.Context, p *tea.Program) error {
+	return runTUI(ctx, service.LiveURL(addr), func(ctx context.Context, p *tea.Program) error {
 		// when the server abruptly closes the connection, the JSON parse fails with an invalid frame payload data error
 		err := service.Stream(ctx, addr, clientID, func(event service.Event) error {
 			handleServiceEvent(p, event)
@@ -438,14 +476,20 @@ func newMetricsReporter(
 	onCeiling func(perGPU map[int]metrics.GpuCeiling),
 ) (*metrics.Reporter, error) {
 	totalGpuCount, err := nvmlClient.GetDeviceCount()
-	if err != nil || totalGpuCount <= 0 {
+	if err != nil {
 		return nil, fmt.Errorf("could not query GPU count: %w", err)
+	}
+	if totalGpuCount <= 0 {
+		return nil, fmt.Errorf("no GPUs detected: device count returned %d", totalGpuCount)
 	}
 
 	allNames := make([]string, totalGpuCount)
 	gpuIDs := make([]string, totalGpuCount)
 	for i := 0; i < totalGpuCount; i++ {
-		uuid, _ := nvmlClient.GetDeviceUUID(i)
+		uuid, err := nvmlClient.GetDeviceUUID(i)
+		if err != nil {
+			return nil, fmt.Errorf("could not query UUID for GPU %d: %w", i, err)
+		}
 		allNames[i], _ = nvmlClient.GetDeviceName(i)
 		gpuIDs[i] = config.GenerateGpuID(uuid)
 	}

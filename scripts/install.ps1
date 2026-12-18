@@ -4,6 +4,17 @@ $BinName = 'utlz'
 $AltBinName = 'utilyze'
 $Version = if ($env:UTLZ_VERSION) { $env:UTLZ_VERSION } else { 'latest' }
 
+function Resolve-PathEntry {
+    param([string]$PathEntry)
+
+    try {
+        $expandedPath = [Environment]::ExpandEnvironmentVariables($PathEntry.Trim('"'))
+        return [System.IO.Path]::GetFullPath($expandedPath).TrimEnd('\', '/')
+    } catch {
+        return $null
+    }
+}
+
 if ($env:UTLZ_INSTALL_DIR) {
     $InstallDir = $env:UTLZ_INSTALL_DIR
 } elseif ($env:LOCALAPPDATA) {
@@ -12,6 +23,11 @@ if ($env:UTLZ_INSTALL_DIR) {
     $InstallDir = Join-Path $env:USERPROFILE '.utilyze\bin'
 } else {
     throw "LOCALAPPDATA and USERPROFILE are not set. Set UTLZ_INSTALL_DIR to the directory you want to install $BinName to."
+}
+
+$InstallDir = Resolve-PathEntry $InstallDir
+if (-not $InstallDir) {
+    throw "Invalid install directory. Set UTLZ_INSTALL_DIR to the directory you want to install $BinName to."
 }
 
 $ProcessorArch = if ($env:PROCESSOR_ARCHITEW6432) {
@@ -26,20 +42,10 @@ switch ($ProcessorArch) {
     default { throw "Unsupported architecture: $ProcessorArch" }
 }
 
-function Normalize-PathEntry {
-    param([string]$PathEntry)
-
-    try {
-        return [System.IO.Path]::GetFullPath($PathEntry.Trim('"')).TrimEnd('\', '/')
-    } catch {
-        return $null
-    }
-}
-
 function Test-DirectoryOnPath {
     param([string]$Directory)
 
-    $normalizedDirectory = Normalize-PathEntry $Directory
+    $normalizedDirectory = Resolve-PathEntry $Directory
     if (-not $normalizedDirectory) {
         return $false
     }
@@ -49,7 +55,7 @@ function Test-DirectoryOnPath {
             continue
         }
 
-        $normalizedEntry = Normalize-PathEntry $entry
+        $normalizedEntry = Resolve-PathEntry $entry
         if ($normalizedEntry -and [string]::Equals($normalizedEntry, $normalizedDirectory, [System.StringComparison]::OrdinalIgnoreCase)) {
             return $true
         }
@@ -61,22 +67,36 @@ function Test-DirectoryOnPath {
 function Add-DirectoryToUserPath {
     param([string]$Directory)
 
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $entries = @()
-    if ($userPath) {
-        $entries = $userPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-    }
-
-    $normalizedDirectory = Normalize-PathEntry $Directory
-    foreach ($entry in $entries) {
-        $normalizedEntry = Normalize-PathEntry $entry
-        if ($normalizedEntry -and [string]::Equals($normalizedEntry, $normalizedDirectory, [System.StringComparison]::OrdinalIgnoreCase)) {
-            return
+    $normalizedDirectory = Resolve-PathEntry $Directory
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        $entries = @()
+        if ($userPath) {
+            $entries = $userPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
         }
+
+        foreach ($entry in $entries) {
+            $normalizedEntry = Resolve-PathEntry $entry
+            if ($normalizedEntry -and [string]::Equals($normalizedEntry, $normalizedDirectory, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return
+            }
+        }
+
+        $entries += $Directory
+        [Environment]::SetEnvironmentVariable('Path', ($entries -join ';'), 'User')
+
+        $updatedPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        foreach ($entry in ($updatedPath -split ';')) {
+            $normalizedEntry = Resolve-PathEntry $entry
+            if ($normalizedEntry -and [string]::Equals($normalizedEntry, $normalizedDirectory, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return
+            }
+        }
+
+        Start-Sleep -Milliseconds 100
     }
 
-    $entries += $Directory
-    [Environment]::SetEnvironmentVariable('Path', ($entries -join ';'), 'User')
+    throw "Could not add $Directory to the user PATH."
 }
 
 function Add-DirectoryToProcessPath {
@@ -107,8 +127,24 @@ try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     } catch {
         # best effort for older Windows PowerShell defaults.
+        Write-Verbose "Could not set TLS 1.2: $_"
     }
-    Invoke-WebRequest -Uri $Url -OutFile $DownloadedBinary -UseBasicParsing
+    $InvokeWebRequestParams = @{
+        Uri = $Url
+        OutFile = $DownloadedBinary
+        TimeoutSec = 60
+    }
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        $InvokeWebRequestParams.UseBasicParsing = $true
+    }
+    Invoke-WebRequest @InvokeWebRequestParams
+
+    if ($env:UTLZ_SHA256) {
+        $actualSha256 = (Get-FileHash -LiteralPath $DownloadedBinary -Algorithm SHA256).Hash
+        if (-not [string]::Equals($actualSha256, $env:UTLZ_SHA256, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Checksum mismatch for $AssetName"
+        }
+    }
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     Copy-Item -LiteralPath $DownloadedBinary -Destination $InstalledBinary -Force
@@ -121,6 +157,7 @@ try {
             $InstalledVersion = ($VersionOutput | Select-Object -First 1)
         }
     } catch {
+        Write-Verbose "Could not determine installed version: $_"
     }
 
     Write-Host "Installed $BinName and $AltBinName to $InstallDir ($InstalledVersion)"
