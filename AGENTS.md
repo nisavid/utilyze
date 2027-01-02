@@ -24,7 +24,14 @@ fork's own pull requests.
 
 Create issues in `nisavid/utilyze` on GitHub, verify their linked Linear
 counterparts in workspace `nisavid`, team `IDV`, then manage them in Linear
-where supported. Read `docs/agents/issue-tracker.md` before tracker work.
+where supported. Read `docs/agents/issue-tracker.md` before tracker work, and
+before you use `gh` on an issue or a pull request.
+
+An issue's Linear status is part of the work. Update it in the same step when
+you mark an issue ready, start, stop, hand over, open a pull request, mark one
+ready for review, turn one back to draft, merge or close one, or finish, and
+when you find the issue blocked. `docs/agents/issue-tracker.md` says which
+status to set and how.
 
 ### Triage labels
 
