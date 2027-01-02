@@ -48,9 +48,7 @@ Never put private context into synced fields or comments.
 
 Keep the Linear integration's existing GitHub state mappings, and use the
 labels in `triage-labels.md`. The mappings don't replace setting the status
-yourself; see **Linear statuses**. Write hold notes, the end of a hold, and
-comments about a wait on the GitHub issue, so that an agent that reads only
-GitHub finds them.
+yourself; see **Linear statuses**.
 Check actual propagation after a state or label change, including changes to
 label definitions. A successful write to one service does not establish the
 other service's state.
@@ -114,6 +112,10 @@ set the status from the table. Don't count on an issue to move by itself.
 **Hold notes.** A hold note gives the date, the owner, the reason, and what
 ends the hold. Write it before moving the issue to Backlog. A map on hold
 still gets its hold note, and its status follows the map row.
+
+**Where these notes go.** Write a hold note, the end of a hold, and what the
+work waits for as comments on the GitHub issue, so that an agent that reads
+only GitHub finds them.
 
 **Assessed issues.** An issue with a recorded intake counts as assessed even
 without a label. An issue with a `wayfinder:` label other than `wayfinder:map`
@@ -185,8 +187,9 @@ which you must then remove after the `Triage label` run finishes.
   Select none while the map is on hold.
 - **Claim:** assign the driving developer before work, then reread the claim
   and blockers. Assignment is an advisory claim. If another claimant appears,
-  treat the child as taken and select again. When you put the child down,
-  remove the assignment that you made for the claim.
+  treat the child as taken and select again. Remove the assignment that you
+  made, unless the other claimant works under the same account. Also remove it
+  when you put the child down.
 - **Resolve:** post the answer as a public resolution comment on the child,
   add its answer-and-link pointer to the map's Decisions so far, and reread to
   verify the pointer before closing the child. Read the current map body before
