@@ -1,0 +1,114 @@
+name: Checks
+
+# Checks the Go code. It doesn't compile the native sampler library in native/.
+#
+# `Checks gate` is meant to be a required check, and a required check that never
+# reports blocks the merge. So this runs on every pull request, with no path or
+# branch filter. `edited` starts a run when a pull request's base branch changes,
+# and also when its title or description does. After a base change, that run may
+# still test the old base: check before you trust its result.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      # Linux builds embed the native sampler library, which isn't in the
+      # repository. No test loads it, so an empty file will do.
+      - name: Stand in for the native sampler library
+        run: touch internal/ffi/sampler/embedded/libutlz_sampler.so.0
+      - name: Check CUPTI loader formatting
+        run: test -z "$(gofmt -l internal/ffi/cupti)"
+      - name: Test with the race detector
+        run: go test -race -count=1 -v ./...
+      # In a privileged process, the CUPTI loader trusts only root-owned libraries.
+      # Its tests for that skip themselves unless they run as root, with gcc and
+      # trusted folders.
+      # `go test` passes when a test skips itself, so here a skip fails the step.
+      - name: Test root-owned CUPTI library paths and constructors
+        shell: bash # Adds pipefail, so that tee can't hide a failed test.
+        run: |
+          log="$RUNNER_TEMP/root-tests.log"
+          sudo env "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$(go env GOCACHE)" \
+            "$(command -v go)" test -count=1 -v ./internal/ffi/cupti | tee "$log"
+          if grep -e '--- SKIP' "$log"; then
+            echo "::error::These CUPTI tests must run here, but they skipped themselves."
+            exit 1
+          fi
+
+  # One job for all platforms, not a matrix. In another project, a gate passed
+  # although matrix jobs that it needed had failed:
+  # https://github.com/btclib-org/btclib/actions/runs/32041142731/attempts/1
+  build:
+    name: Build for every released platform
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Stand in for the native sampler library
+        run: touch internal/ffi/sampler/embedded/libutlz_sampler.so.0
+      - name: Build, vet, and compile tests
+        env:
+          CGO_ENABLED: '0'
+          # The platforms that build-and-release.yml releases.
+          PLATFORMS: linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
+        run: |
+          failed=
+          for platform in $PLATFORMS; do
+            export GOOS="${platform%/*}" GOARCH="${platform#*/}"
+            echo "::group::$platform"
+            go build ./... && go vet ./... &&
+              go test -c -o "$RUNNER_TEMP/tests/$platform/" ./... ||
+              failed="$failed $platform"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::Failed for:$failed"
+            exit 1
+          fi
+
+  # Every job above must be listed in `needs`, or its failure won't block a merge.
+  gate:
+    name: Checks gate
+    needs: [test, build]
+    # Without this, a failed job would skip the gate, and GitHub counts a skipped
+    # required check as passed.
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - name: Check required job results
+        if: ${{ always() }}
+        shell: sh
+        working-directory: .
+        env:
+          NEEDS_RESULTS: ${{ join(needs.*.result, ',') }}
+        run: |
+          printf 'Needed job results: %s\n' "$NEEDS_RESULTS"
+          remaining=$NEEDS_RESULTS
+          while :; do
+            case "$remaining" in
+              success) exit 0 ;;
+              success,*) remaining=${remaining#*,} ;;
+              *) exit 1 ;;
+            esac
+          done
