@@ -5,7 +5,8 @@ name: Checks
 # `Checks gate` is meant to be a required check, and a required check that never
 # reports blocks the merge. So this runs on every pull request, with no path or
 # branch filter. `edited` starts a run when a pull request's base branch changes,
-# but that run may still test the old base: check before you trust its result.
+# and also when its title or description does. After a base change, that run may
+# still test the old base: check before you trust its result.
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
@@ -33,12 +34,20 @@ jobs:
         run: test -z "$(gofmt -l internal/ffi/cupti)"
       - name: Test with the race detector
         run: go test -race -count=1 -v ./...
-      # The CUPTI loader trusts only root-owned libraries, and its tests for that
-      # skip themselves unless they run as root.
+      # In a privileged process, the CUPTI loader trusts only root-owned libraries.
+      # Its tests for that skip themselves unless they run as root, with gcc and
+      # trusted folders.
+      # `go test` passes when a test skips itself, so here a skip fails the step.
       - name: Test root-owned CUPTI library paths and constructors
+        shell: bash # Adds pipefail, so that tee can't hide a failed test.
         run: |
+          log="$RUNNER_TEMP/root-tests.log"
           sudo env "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$(go env GOCACHE)" \
-            "$(command -v go)" test -count=1 -v ./internal/ffi/cupti
+            "$(command -v go)" test -count=1 -v ./internal/ffi/cupti | tee "$log"
+          if grep -e '--- SKIP' "$log"; then
+            echo "::error::These CUPTI tests must run here, but they skipped themselves."
+            exit 1
+          fi
 
   # One job for all platforms, not a matrix. In another project, a gate passed
   # although matrix jobs that it needed had failed:
